@@ -100,17 +100,37 @@ class VoiceLiveClient:
     # Connection
     # ------------------------------------------------------------------ #
     def _build_url(self) -> str:
-        host = self._settings.endpoint
-        scheme_host = host.replace("https://", "wss://").replace("http://", "ws://")
-        api_version = self._config.api_version or self._settings.api_version
-        path = self._config.realtime_path
-        if not path.startswith("/"):
-            path = "/" + path
-        return (
-            f"{scheme_host}{path}"
-            f"?api-version={api_version}"
-            f"&deployment={self._settings.deployment}"
-        )
+        """Construct the Azure OpenAI Realtime (GA) WebSocket URL.
+
+        The verified working format for ``gpt-realtime-2`` deployed on the
+        Azure OpenAI resource is the GA realtime endpoint::
+
+            wss://<resource>.openai.azure.com/openai/v1/realtime?model=<deployment>
+
+        Two things are critical and were confirmed against the live endpoint:
+
+        * The query parameter is ``model`` (the deployment name), NOT
+          ``deployment`` (the older preview convention).
+        * The GA realtime endpoint does **not** accept an ``api-version``
+          query parameter -- including one returns HTTP 404. The value loaded
+          from ``AZURE_VOICE_LIVE_API_VERSION`` is therefore intentionally not
+          appended to the URL.
+        """
+        # Safe https -> wss conversion: replace only the leading scheme so a
+        # literal "https" elsewhere in the string is never touched.
+        host = self._settings.endpoint.rstrip("/")
+        if host.startswith("https://"):
+            scheme_host = "wss://" + host[len("https://"):]
+        elif host.startswith("http://"):
+            scheme_host = "ws://" + host[len("http://"):]
+        else:
+            scheme_host = host
+
+        # Collapse the path to exactly one leading slash and no trailing slash
+        # so joining with the host can never produce a double slash.
+        path = "/" + self._config.realtime_path.strip().strip("/")
+
+        return f"{scheme_host}{path}?model={self._settings.deployment}"
 
     async def _main(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -138,23 +158,53 @@ class VoiceLiveClient:
         except Exception as ex:  # noqa: BLE001
             logger.exception("VoiceLive: connection error: {}", ex)
 
+    def _normalized_vad_type(self) -> str:
+        """Return a GA-valid turn_detection type.
+
+        The Azure OpenAI Realtime GA endpoint only accepts ``server_vad``,
+        ``semantic_vad`` or ``none``. The Voice Live-only ``azure_semantic_vad``
+        is mapped to ``server_vad`` (whose threshold/padding/silence parameters
+        line up with the config fields).
+        """
+        vad = (self._config.vad_type or "server_vad").strip()
+        if vad in {"azure_semantic_vad", ""}:
+            return "server_vad"
+        return vad
+
     async def _send_session_update(self) -> None:
+        # GA realtime schema: session.type is required, output is controlled by
+        # ``output_modalities``, and all audio settings are nested under
+        # ``audio.input`` / ``audio.output`` (the old flat
+        # input_audio_format/output_audio_format/voice/turn_detection keys and
+        # the top-level ``modalities`` key are no longer valid).
         session: dict[str, Any] = {
-            "modalities": ["text", "audio"],
-            "voice": {"type": "openai", "name": self._config.voice},
+            "type": "realtime",
             "instructions": self._instructions,
-            "input_audio_format": "pcm16",
-            "output_audio_format": "pcm16",
-            "input_audio_transcription": {"model": "whisper-1"},
-            "turn_detection": {
-                "type": self._config.vad_type,
-                "threshold": self._config.vad_threshold,
-                "prefix_padding_ms": self._config.prefix_padding_ms,
-                "silence_duration_ms": self._config.silence_duration_ms,
+            "output_modalities": ["audio"],
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcm", "rate": self._config.input_sample_rate},
+                    "transcription": {"model": "whisper-1"},
+                    "turn_detection": {
+                        "type": self._normalized_vad_type(),
+                        "threshold": self._config.vad_threshold,
+                        "prefix_padding_ms": self._config.prefix_padding_ms,
+                        "silence_duration_ms": self._config.silence_duration_ms,
+                        "create_response": True,
+                    },
+                },
+                "output": {
+                    "voice": self._config.voice,
+                    "format": {"type": "audio/pcm", "rate": self._config.output_sample_rate},
+                },
             },
         }
         await self._send_event({"type": "session.update", "session": session})
-        logger.info("VoiceLive: session.update sent (voice={}, vad={}).", self._config.voice, self._config.vad_type)
+        logger.info(
+            "VoiceLive: session.update sent (voice={}, vad={}).",
+            self._config.voice,
+            self._normalized_vad_type(),
+        )
 
     async def _send_event(self, event: dict[str, Any]) -> None:
         if self._ws is None:
@@ -232,10 +282,27 @@ class VoiceLiveClient:
             return True
         try:
             frame = np.frombuffer(data, dtype=np.int16)
+            # openWakeWord requires 16 kHz audio, but the mic now captures at
+            # >= 24 kHz for Azure. Downsample only the gating path.
+            if self._config.input_sample_rate != 16000:
+                frame = self._resample_int16(frame, self._config.input_sample_rate, 16000)
             return bool(self._wake_word_detector.process(frame))
         except Exception as ex:  # noqa: BLE001
             logger.warning("VoiceLive: wake-word detection error: {}", ex)
             return False
+
+    @staticmethod
+    def _resample_int16(frame: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+        """Linear-interpolation resample of int16 PCM (adequate for wake-word gating)."""
+        if src_rate == dst_rate or frame.size == 0:
+            return frame
+        n_out = int(round(frame.size * dst_rate / src_rate))
+        if n_out <= 0:
+            return frame[:0]
+        x_old = np.linspace(0.0, 1.0, num=frame.size, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, num=n_out, endpoint=False)
+        resampled = np.interp(x_new, x_old, frame.astype(np.float32))
+        return resampled.astype(np.int16)
 
     def _maybe_return_to_idle(self) -> None:
         if not self._gating_enabled or not self._active:
@@ -315,7 +382,9 @@ class VoiceLiveClient:
         etype = event.get("type", "")
 
         # ---- The ONLY event we play as audio ----
-        if etype == "response.audio.delta":
+        # GA renamed "response.audio.delta" -> "response.output_audio.delta";
+        # accept both so the client works on GA and legacy preview endpoints.
+        if etype in ("response.output_audio.delta", "response.audio.delta"):
             delta = event.get("delta")
             if delta:
                 self._enqueue_playback(base64.b64decode(delta))
@@ -328,7 +397,11 @@ class VoiceLiveClient:
                 self._played_samples = 0
             return
 
-        if etype in ("response.created", "response.audio.done"):
+        if etype in (
+            "response.created",
+            "response.output_audio.done",
+            "response.audio.done",
+        ):
             return
 
         if etype == "input_audio_buffer.speech_started":
@@ -346,7 +419,7 @@ class VoiceLiveClient:
             self._last_turn_ts = time.time()
             return
 
-        if etype == "response.audio_transcript.done":
+        if etype in ("response.output_audio_transcript.done", "response.audio_transcript.done"):
             transcript = (event.get("transcript") or "").strip()
             if transcript:
                 self._log_assistant_transcript(transcript)
@@ -450,7 +523,7 @@ class VoiceLiveClient:
                 {
                     "type": "response.create",
                     "response": {
-                        "modalities": ["audio", "text"],
+                        "output_modalities": ["audio"],
                         "instructions": f"Say the following to the user, verbatim and nothing else: {text}",
                     },
                 }

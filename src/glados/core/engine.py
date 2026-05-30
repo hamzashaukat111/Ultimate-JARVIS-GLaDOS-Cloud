@@ -127,6 +127,7 @@ class GladosConfig(BaseModel):
     mcp_servers: list[MCPServerConfig] | None = None
     use_voice_live: bool = False
     use_azure_vision: bool = False
+    use_azure_llm: bool = False
     wake_word_engine: str | None = None
     voice_live: VoiceLiveConfig | None = None
 
@@ -852,13 +853,36 @@ class Glados:
             tts_model = get_speech_synthesizer(config.voice)
             audio_io = get_audio_system(backend_type=config.audio_io)
 
+        # When Azure LLM routing is enabled, the text/reasoning path (the
+        # LanguageModelProcessor used by the TUI, autonomy, and subagents) is
+        # pointed at the Azure OpenAI chat-completions endpoint instead of the
+        # local Ollama URL in the YAML. Credentials come from .env. Azure
+        # authenticates with an ``api-key`` header (not ``Authorization: Bearer``),
+        # so the key is passed via headers and ``api_key`` is left unset.
+        completion_url: Any = config.completion_url
+        llm_model = config.llm_model
+        api_key = config.api_key
+        llm_headers = config.llm_headers
+        if config.use_azure_llm:
+            from ..utils.env import azure_openai
+
+            azure = azure_openai()
+            completion_url = (
+                f"{azure.endpoint}/openai/deployments/{azure.deployment}"
+                f"/chat/completions?api-version={azure.api_version}"
+            )
+            llm_model = azure.deployment
+            api_key = None
+            llm_headers = {**(config.llm_headers or {}), "api-key": azure.api_key}
+            logger.info("Azure LLM routing enabled: requests will target {}", completion_url)
+
         return cls(
             asr_model=asr_model,
             tts_model=tts_model,
             audio_io=audio_io,
-            completion_url=config.completion_url,
-            llm_model=config.llm_model,
-            api_key=config.api_key,
+            completion_url=completion_url,
+            llm_model=llm_model,
+            api_key=api_key,
             interruptible=config.interruptible,
             wake_word=config.wake_word,
             announcement=config.announcement,
@@ -871,7 +895,7 @@ class Glados:
             input_mode=config.input_mode,
             tts_enabled=config.tts_enabled,
             asr_muted=config.asr_muted,
-            llm_headers=config.llm_headers,
+            llm_headers=llm_headers,
             use_voice_live=config.use_voice_live,
             voice_live_config=config.voice_live,
             wake_word_engine=config.wake_word_engine,

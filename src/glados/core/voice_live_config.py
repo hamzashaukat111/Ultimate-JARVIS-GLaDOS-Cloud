@@ -18,17 +18,20 @@ class VoiceLiveConfig(BaseModel):
         description="Realtime output voice (e.g. 'alloy' or 'echo').",
     )
     realtime_path: str = Field(
-        default="/openai/realtime",
-        description="WebSocket path appended to the Voice Live endpoint host.",
+        default="/openai/v1/realtime",
+        description="WebSocket path for the Azure OpenAI Realtime GA endpoint (uses ?model=, no api-version).",
     )
     api_version: str | None = Field(
         default=None,
-        description="Override the Voice Live api-version. Defaults to the env loader value if None.",
+        description=(
+            "Reference only. The Azure OpenAI Realtime GA endpoint does not accept an api-version "
+            "query parameter, so this is intentionally not appended to the realtime URL."
+        ),
     )
     input_sample_rate: int = Field(
-        default=16000,
+        default=24000,
         gt=0,
-        description="Microphone capture sample rate (PCM16) sent to Azure.",
+        description="Microphone capture sample rate (PCM16) sent to Azure. GA realtime requires >= 24000.",
     )
     output_sample_rate: int = Field(
         default=24000,
@@ -36,8 +39,8 @@ class VoiceLiveConfig(BaseModel):
         description="Playback sample rate (PCM16) for response.audio.delta bytes.",
     )
     vad_type: str = Field(
-        default="azure_semantic_vad",
-        description="Turn-detection type for semantic VAD.",
+        default="server_vad",
+        description="Turn-detection type for the GA realtime endpoint: 'server_vad', 'semantic_vad', or 'none'.",
     )
     vad_threshold: float = Field(
         default=0.5,

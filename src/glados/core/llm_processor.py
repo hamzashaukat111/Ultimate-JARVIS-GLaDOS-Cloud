@@ -205,7 +205,12 @@ class LanguageModelProcessor:
             if line.get("done_marker"):  # Handle [DONE] marker
                 return None
             elif "choices" in line:  # OpenAI format
-                delta = line.get("choices", [{}])[0].get("delta", {})
+                choices = line.get("choices") or []
+                if not choices:
+                    # Azure OpenAI emits a leading chunk with empty choices that
+                    # only carries prompt_filter_results; nothing to stream yet.
+                    return None
+                delta = choices[0].get("delta", {})
                 tool_calls = delta.get("tool_calls")
                 if tool_calls:
                     return tool_calls
