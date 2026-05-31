@@ -26,7 +26,7 @@ tool_definitions = [
 tool_classes = {
     "do_nothing": DoNothing,
     "get_report": GetReport,
-    "slow clap": SlowClap,
+    "slow_clap": SlowClap,
     "speak": Speak,
     "vision_look": VisionLook,
     "get_preferences": GetPreferences,

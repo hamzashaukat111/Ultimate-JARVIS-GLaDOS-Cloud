@@ -962,6 +962,16 @@ class Glados:
             tts_queue=self.tts_queue,
             wake_word_detector=wake_word_detector,
             observability_bus=self.observability_bus,
+            mcp_manager=self.mcp_manager,
+            tool_config={
+                **self.tool_config,
+                "vision_request_queue": self.vision_request_queue,
+                "vision_tool_timeout": self.tool_timeout,
+                "tts_queue": self.tts_queue,
+                "preferences_store": self.preferences_store,
+                "slot_store": self.autonomy_slots,
+            },
+            tool_timeout=self.tool_timeout,
         )
 
     def run(self) -> None:

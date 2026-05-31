@@ -6,6 +6,7 @@ import queue
 import re
 import threading
 import time
+from copy import deepcopy
 from typing import Any, ClassVar
 from urllib.parse import urlparse
 import uuid
@@ -345,7 +346,7 @@ class LanguageModelProcessor:
         filtered: list[dict[str, Any]] = []
         for tool in tools:
             name = tool.get("function", {}).get("name", "")
-            if name == "slow clap" and not wants_clap:
+            if name == "slow_clap" and not wants_clap:
                 continue
             if name.startswith("mcp.") and not wants_system:
                 continue
@@ -369,18 +370,20 @@ class LanguageModelProcessor:
             tool_call.setdefault("type", "function")
             if not tool_call.get("id"):
                 tool_call["id"] = f"toolcall_{uuid.uuid4().hex}"
+        assistant_tool_calls = deepcopy(tool_calls)
         self._conversation_store.append(
-            {"role": "assistant", "index": 0, "tool_calls": tool_calls, "finish_reason": "tool_calls"}
+            {"role": "assistant", "content": None, "tool_calls": assistant_tool_calls}
         )
         tool_labels = [call.get("function", {}).get("name", "unknown") for call in tool_calls]
         tool_label_text = ", ".join(tool_labels)
         suffix = " (autonomy)" if autonomy_mode else ""
         logger.success("LLM tool calls queued: {}{}", tool_label_text, suffix)
         for tool_call in tool_calls:
+            queued_call = deepcopy(tool_call)
             if autonomy_mode:
-                tool_call["autonomy"] = True
-            logger.debug("LLM Processor: Sending to tool calls queue: '{}'", tool_call)
-            self.tool_calls_queue.put(tool_call)
+                queued_call["autonomy"] = True
+            logger.debug("LLM Processor: Sending to tool calls queue: '{}'", queued_call)
+            self.tool_calls_queue.put(queued_call)
         if self._observability_bus:
             tool_names = [call.get("function", {}).get("name", "unknown") for call in tool_calls]
             self._observability_bus.emit(
@@ -389,6 +392,76 @@ class LanguageModelProcessor:
                 message=",".join(tool_names),
                 meta={"count": len(tool_names), "autonomy": autonomy_mode},
             )
+
+    @staticmethod
+    def _outstanding_tool_call_ids(messages: list[dict[str, Any]]) -> set[str]:
+        """Return tool_call_ids required by the latest unresolved assistant tool call.
+
+        Scans in reverse to find the most recent assistant message with
+        ``tool_calls``, then collects all resolved ``tool`` responses that
+        follow it.  This avoids stale tool-call batches deep in compacted
+        history from permanently blocking the gate.
+        """
+        # 1. Walk backwards to find the last assistant tool-call batch.
+        last_tc_idx: int | None = None
+        for idx in range(len(messages) - 1, -1, -1):
+            msg = messages[idx]
+            if msg.get("role") == "assistant" and isinstance(msg.get("tool_calls"), list):
+                last_tc_idx = idx
+                break
+
+        if last_tc_idx is None:
+            return set()
+
+        # 2. Collect all expected IDs from that batch.
+        outstanding = {
+            str(call.get("id"))
+            for call in messages[last_tc_idx].get("tool_calls", [])
+            if isinstance(call, dict) and call.get("id")
+        }
+
+        # 3. Discard IDs that have a matching tool response after the batch.
+        for msg in messages[last_tc_idx + 1:]:
+            if msg.get("role") == "tool":
+                tool_call_id = msg.get("tool_call_id")
+                if tool_call_id:
+                    outstanding.discard(str(tool_call_id))
+
+        return outstanding
+
+    def _record_tool_result_and_should_request(self, tool_message: dict[str, Any]) -> bool:
+        """Append a tool result only when it belongs to a pending call.
+
+        Azure validates that an assistant message with N tool calls is followed
+        by exactly N matching tool messages before the next assistant request.
+        ToolExecutor runs calls independently, so parallel tool results can
+        arrive one at a time. We append each result but suppress the next LLM
+        request until every pending tool_call_id has a matching tool message.
+        """
+        tool_call_id = tool_message.get("tool_call_id")
+        if not tool_call_id:
+            logger.warning("LLM Processor: dropping tool message without tool_call_id: {}", tool_message)
+            return False
+
+        outstanding_before = self._outstanding_tool_call_ids(self._conversation_store.snapshot())
+        if str(tool_call_id) not in outstanding_before:
+            logger.warning(
+                "LLM Processor: dropping tool result for non-pending tool_call_id '{}'. Pending IDs: {}",
+                tool_call_id,
+                sorted(outstanding_before),
+            )
+            return False
+
+        self._conversation_store.append(tool_message)
+        outstanding_after = self._outstanding_tool_call_ids(self._conversation_store.snapshot())
+        if outstanding_after:
+            logger.info(
+                "LLM Processor: waiting for {} remaining tool result(s): {}",
+                len(outstanding_after),
+                sorted(outstanding_after),
+            )
+            return False
+        return True
 
     def _process_sentence_for_tts(self, current_sentence_parts: list[str]) -> None:
         """
@@ -685,7 +758,48 @@ class LanguageModelProcessor:
                     inflight_guard = True
                 else:
                     inflight_guard = False
-                self._conversation_store.append(llm_message)
+                if llm_message.get("role") == "tool":
+                    if not self._record_tool_result_and_should_request(llm_message):
+                        if inflight_guard:
+                            self._inflight_counter.decrement()
+                        continue
+                else:
+                    outstanding = self._outstanding_tool_call_ids(self._conversation_store.snapshot())
+                    if outstanding:
+                        # Track how many times this specific message has been
+                        # deferred to prevent unbounded spin when tools are
+                        # very slow or a result is permanently lost.
+                        defer_count = llm_input.get("_defer_count", 0) + 1
+                        max_defers = 200  # ~10 s at 50 ms pause_time
+                        if defer_count > max_defers:
+                            logger.warning(
+                                "LLM Processor: max defer count ({}) exceeded for {} message; "
+                                "proceeding despite {} outstanding tool result(s): {}",
+                                max_defers,
+                                llm_message.get("role", "unknown"),
+                                len(outstanding),
+                                sorted(outstanding),
+                            )
+                            # Fall through to append and process normally.
+                        else:
+                            logger.info(
+                                "LLM Processor: deferring {} message until pending tool result(s) arrive "
+                                "(attempt {}/{}): {}",
+                                llm_message.get("role", "unknown"),
+                                defer_count,
+                                max_defers,
+                                sorted(outstanding),
+                            )
+                            try:
+                                deferred = {**llm_input, "_defer_count": defer_count}
+                                self.llm_input_queue.put_nowait(deferred)
+                            except queue.Full:
+                                logger.warning("LLM Processor: dropped deferred message because queue is full.")
+                            if inflight_guard:
+                                self._inflight_counter.decrement()
+                            time.sleep(self.pause_time)
+                            continue
+                    self._conversation_store.append(llm_message)
 
                 allow_tools = bool(llm_input.get("_allow_tools", True))
                 tools = self._build_tools(autonomy_mode) if allow_tools else []
