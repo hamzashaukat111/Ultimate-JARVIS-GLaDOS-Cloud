@@ -28,6 +28,7 @@ Glados:
   voice_live:
     # voice: "alloy"            # Azure realtime output voice (alloy or echo)
     voice: "echo"            # Azure realtime output voice (alloy or echo)
+    # voice: "shimmer" #female voice
     realtime_path: "/openai/v1/realtime"   # Azure OpenAI Realtime GA path (uses ?model=, NO api-version)
     input_sample_rate: 24000   # GA realtime requires >= 24000 for input PCM
     output_sample_rate: 24000
