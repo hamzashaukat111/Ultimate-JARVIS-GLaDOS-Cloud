@@ -102,6 +102,12 @@ class VoiceLiveClient:
         # send response.create once ALL pending tool outputs have been returned.
         self._pending_tool_calls: set[str] = set()
 
+        try:
+            import pygame
+            pygame.mixer.init()
+        except Exception as ex:
+            logger.warning("VoiceLive: pygame mixer init failed: {}", ex)
+
     # ------------------------------------------------------------------ #
     # Thread entry point
     # ------------------------------------------------------------------ #
@@ -398,6 +404,12 @@ class VoiceLiveClient:
             if self._gating_enabled and not self._active:
                 if self._detect_wake_word(data):
                     logger.success("VoiceLive: wake word detected, activating Azure stream.")
+                    try:
+                        import pygame
+                        pygame.mixer.music.load("data/The Clash - Should I Stay Or Should I Go.mp3")
+                        pygame.mixer.music.play()
+                    except Exception as ex:
+                        logger.warning("VoiceLive: failed to play wake song: {}", ex)
                     self._active = True
                     self._last_turn_ts = time.time()
                 else:
@@ -539,6 +551,12 @@ class VoiceLiveClient:
             return
 
         if etype == "input_audio_buffer.speech_stopped":
+            try:
+                import pygame
+                if pygame.mixer.get_init() and pygame.mixer.music.get_busy():
+                    pygame.mixer.music.fadeout(1000)
+            except Exception:
+                pass
             self._last_turn_ts = time.time()
             return
 
