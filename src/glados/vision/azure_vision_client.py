@@ -46,6 +46,35 @@ class AzureVisionClient:
         b64 = base64.b64encode(buffer.tobytes()).decode("ascii")
         return f"data:image/jpeg;base64,{b64}"
 
+    @staticmethod
+    def _build_messages(prompt: str, image_data_uri: str) -> list[dict[str, object]]:
+        """Build the user message in OpenAI multimodal chat format."""
+        return [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": image_data_uri},
+                    },
+                ],
+            }
+        ]
+
+    @staticmethod
+    def _build_payload(messages: list[dict[str, object]], max_completion_tokens: int) -> dict[str, object]:
+        """Build a chat-completions body compatible with gpt-chat-latest on Azure.
+
+        Newer Azure chat deployments reject ``max_tokens`` (use
+        ``max_completion_tokens``) and reject non-default ``temperature``.
+        The image block itself follows the standard OpenAI vision shape.
+        """
+        return {
+            "messages": messages,
+            "max_completion_tokens": max(1, max_completion_tokens),
+        }
+
     def describe(
         self,
         frame_bgr: NDArray[np.uint8],
@@ -53,30 +82,30 @@ class AzureVisionClient:
         max_tokens: int = 256,
         timeout: float = 30.0,
     ) -> str | None:
-        """Return Azure's description of the frame, or None on failure."""
+        """Return Azure's description of the frame, or None on failure.
+
+        Args:
+            max_tokens: Mapped to ``max_completion_tokens`` in the API body
+                (kept as ``max_tokens`` here for callers using VisionConfig).
+        """
         try:
             data_uri = self._encode_frame(frame_bgr)
         except ValueError as ex:
             logger.error("Azure vision: {}", ex)
             return None
 
-        payload = {
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": data_uri}},
-                    ],
-                }
-            ],
-            "max_tokens": max_tokens,
-            "temperature": 0.2,
-        }
+        messages = self._build_messages(prompt, data_uri)
+        payload = self._build_payload(messages, max_completion_tokens=max_tokens)
 
         try:
             response = requests.post(self._url, headers=self._headers, json=payload, timeout=timeout)
-            response.raise_for_status()
+            if response.status_code >= 400:
+                logger.error(
+                    "Azure vision HTTP {}: {}",
+                    response.status_code,
+                    response.text.strip()[:800],
+                )
+                return None
             body = response.json()
             content = body["choices"][0]["message"]["content"]
             if isinstance(content, list):

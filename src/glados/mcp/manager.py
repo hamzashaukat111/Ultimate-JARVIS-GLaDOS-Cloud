@@ -192,6 +192,7 @@ class MCPManager:
         while not self._shutdown_event.is_set() and self._shutdown_async:
             try:
                 async with self._open_transport(config) as (read_stream, write_stream):
+                    # pyrefly: ignore [not-callable]
                     async with ClientSession(read_stream, write_stream) as session:
                         await session.initialize()
                         self._sessions[config.name] = session
@@ -232,6 +233,7 @@ class MCPManager:
         if config.transport == "stdio":
             if not config.command:
                 raise MCPError(f"MCP server '{config.name}' requires a command for stdio transport.")
+            # pyrefly: ignore [not-callable]
             params = StdioServerParameters(command=config.command, args=config.args, env=config.env)
             # Suppress subprocess stderr to prevent MCP logs from corrupting TUI
             return stdio_client(params, errlog=subprocess.DEVNULL)
@@ -244,13 +246,16 @@ class MCPManager:
             headers.setdefault("Authorization", f"Bearer {config.token}")
 
         if config.transport == "http":
+            # pyrefly: ignore [not-callable]
             return streamable_http_client(str(config.url), headers=headers)
         if config.transport == "sse":
+            # pyrefly: ignore [not-callable]
             return sse_client(str(config.url), headers=headers)
 
         raise MCPError(f"MCP server '{config.name}' has unsupported transport '{config.transport}'.")
 
     async def _refresh_tools(self, config: MCPServerConfig, session: ClientSession) -> None:
+        # pyrefly: ignore [not-callable]
         response = await session.list_tools()
         tools = self._extract_list(response, "tools")
         entries: dict[str, MCPToolEntry] = {}

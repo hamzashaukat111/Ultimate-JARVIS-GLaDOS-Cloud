@@ -19,6 +19,7 @@ import asyncio
 import base64
 import json
 import queue
+import re
 import threading
 import time
 from typing import Any
@@ -29,6 +30,7 @@ import sounddevice as sd
 import websockets
 
 from ..observability import ObservabilityBus, trim_message
+from ..tools import all_tools, tool_classes, tool_definitions
 from ..utils.env import AzureVoiceLiveSettings
 from .conversation_store import ConversationStore
 from .voice_live_config import VoiceLiveConfig
@@ -49,6 +51,9 @@ class VoiceLiveClient:
         tts_queue: queue.Queue[str] | None = None,
         wake_word_detector: Any | None = None,
         observability_bus: ObservabilityBus | None = None,
+        mcp_manager: Any | None = None,
+        tool_config: dict[str, Any] | None = None,
+        tool_timeout: float = 30.0,
     ) -> None:
         self._settings = settings
         self._config = config
@@ -60,6 +65,9 @@ class VoiceLiveClient:
         self._tts_queue = tts_queue
         self._wake_word_detector = wake_word_detector
         self._observability_bus = observability_bus
+        self._mcp_manager = mcp_manager
+        self._tool_config = tool_config or {}
+        self._tool_timeout = tool_timeout
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._ws: Any = None
@@ -81,6 +89,24 @@ class VoiceLiveClient:
         # Tracking for interruption / truncation.
         self._current_item_id: str | None = None
         self._played_samples = 0  # samples played for the current assistant item
+
+        # Tool name translation: Azure Realtime rejects periods in tool names
+        # (regex: ^[a-zA-Z0-9_-]+$).  MCP tools use dot-notation
+        # (e.g. "mcp.system_info.cpu_load").  This dict maps sanitized names
+        # back to the originals for execution dispatch.
+        self._tool_name_map: dict[str, str] = {}
+
+        # Debounce tracking for parallel tool calls.  Azure crashes with
+        # "conversation_already_has_active_response" if response.create is
+        # sent while a previous response is still being generated.  We only
+        # send response.create once ALL pending tool outputs have been returned.
+        self._pending_tool_calls: set[str] = set()
+
+        try:
+            import pygame
+            pygame.mixer.init()
+        except Exception as ex:
+            logger.warning("VoiceLive: pygame mixer init failed: {}", ex)
 
     # ------------------------------------------------------------------ #
     # Thread entry point
@@ -171,6 +197,110 @@ class VoiceLiveClient:
             return "server_vad"
         return vad
 
+    @staticmethod
+    def _valid_tool_name(name: str) -> bool:
+        """Check if a name satisfies Azure Realtime's strict regex.
+
+        Azure requires: ``^[a-zA-Z0-9_-]+$`` — periods are NOT allowed.
+        """
+        return bool(re.fullmatch(r"[a-zA-Z0-9_-]+", name))
+
+    @staticmethod
+    def _sanitize_tool_name_for_azure(name: str) -> str:
+        """Replace characters forbidden by Azure Realtime with underscores.
+
+        Azure tool names must match ``^[a-zA-Z0-9_-]+$``.  MCP tools use
+        dot-notation (e.g. ``mcp.system_info.cpu_load``), so periods are
+        replaced with underscores.  Any other non-conforming characters are
+        also replaced, consecutive underscores are collapsed, and
+        leading/trailing underscores are stripped.
+        """
+        safe = re.sub(r"[^a-zA-Z0-9_-]", "_", name)
+        safe = re.sub(r"_+", "_", safe)
+        safe = safe.strip("_")
+        return safe
+
+    @classmethod
+    def _to_realtime_tool(cls, tool: dict[str, Any]) -> dict[str, Any] | None:
+        """Convert chat-completions tool shape to realtime session tool shape."""
+        if tool.get("type") != "function":
+            return None
+        function = tool.get("function")
+        if not isinstance(function, dict):
+            return None
+        name = function.get("name")
+        if not isinstance(name, str) or not name.strip():
+            logger.warning("VoiceLive: skipping tool with missing name.")
+            return None
+        realtime_tool: dict[str, Any] = {
+            "type": "function",
+            "name": name,
+            "description": str(function.get("description") or ""),
+            "parameters": function.get("parameters") or {"type": "object", "properties": {}},
+        }
+        return realtime_tool
+
+    def _build_realtime_tools(self) -> list[dict[str, Any]]:
+        """Return native + MCP tools in the OpenAI Realtime function schema.
+
+        Tool names containing periods (MCP dot-notation) are sanitized to
+        underscores, and the mapping is stored in ``self._tool_name_map`` so
+        that incoming function-call events can be reverse-translated back to
+        the original name for execution dispatch.
+        """
+        chat_tools = list(tool_definitions)
+        if self._mcp_manager is not None:
+            # MCP tools are discovered asynchronously; give startup a small
+            # window so the initial session.update includes them when possible.
+            deadline = time.time() + 3.0
+            mcp_tools: list[dict[str, Any]] = []
+            while time.time() < deadline:
+                try:
+                    mcp_tools = self._mcp_manager.get_tool_definitions()
+                except Exception as ex:  # noqa: BLE001
+                    logger.warning("VoiceLive: failed to load MCP tool definitions: {}", ex)
+                    break
+                if mcp_tools:
+                    break
+                time.sleep(0.1)
+            chat_tools.extend(mcp_tools)
+
+        self._tool_name_map.clear()
+        realtime_tools: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for tool in chat_tools:
+            realtime_tool = self._to_realtime_tool(tool)
+            if not realtime_tool:
+                continue
+            original_name: str = realtime_tool["name"]
+
+            # Sanitize names that violate Azure's regex.
+            if self._valid_tool_name(original_name):
+                safe_name = original_name
+            else:
+                safe_name = self._sanitize_tool_name_for_azure(original_name)
+                if not safe_name or not self._valid_tool_name(safe_name):
+                    logger.warning(
+                        "VoiceLive: skipping tool '{}' — name cannot be sanitized for Azure.",
+                        original_name,
+                    )
+                    continue
+                self._tool_name_map[safe_name] = original_name
+
+            if safe_name in seen:
+                continue
+            seen.add(safe_name)
+            realtime_tool["name"] = safe_name
+            realtime_tools.append(realtime_tool)
+
+        if self._tool_name_map:
+            logger.info(
+                "VoiceLive: tool name map has {} translation(s): {}",
+                len(self._tool_name_map),
+                self._tool_name_map,
+            )
+        return realtime_tools
+
     async def _send_session_update(self) -> None:
         # GA realtime schema: session.type is required, output is controlled by
         # ``output_modalities``, and all audio settings are nested under
@@ -181,6 +311,7 @@ class VoiceLiveClient:
             "type": "realtime",
             "instructions": self._instructions,
             "output_modalities": ["audio"],
+            "tool_choice": "auto",
             "audio": {
                 "input": {
                     "format": {"type": "audio/pcm", "rate": self._config.input_sample_rate},
@@ -199,6 +330,10 @@ class VoiceLiveClient:
                 },
             },
         }
+        tools = self._build_realtime_tools()
+        if tools:
+            session["tools"] = tools
+            logger.success("VoiceLive: registered {} tool(s) with realtime session.", len(tools))
         await self._send_event({"type": "session.update", "session": session})
         logger.info(
             "VoiceLive: session.update sent (voice={}, vad={}).",
@@ -269,6 +404,12 @@ class VoiceLiveClient:
             if self._gating_enabled and not self._active:
                 if self._detect_wake_word(data):
                     logger.success("VoiceLive: wake word detected, activating Azure stream.")
+                    try:
+                        import pygame
+                        pygame.mixer.music.load("data/The Clash - Should I Stay Or Should I Go.mp3")
+                        pygame.mixer.music.play()
+                    except Exception as ex:
+                        logger.warning("VoiceLive: failed to play wake song: {}", ex)
                     self._active = True
                     self._last_turn_ts = time.time()
                 else:
@@ -302,6 +443,7 @@ class VoiceLiveClient:
         x_old = np.linspace(0.0, 1.0, num=frame.size, endpoint=False)
         x_new = np.linspace(0.0, 1.0, num=n_out, endpoint=False)
         resampled = np.interp(x_new, x_old, frame.astype(np.float32))
+        # pyrefly: ignore [bad-return]
         return resampled.astype(np.int16)
 
     def _maybe_return_to_idle(self) -> None:
@@ -409,6 +551,12 @@ class VoiceLiveClient:
             return
 
         if etype == "input_audio_buffer.speech_stopped":
+            try:
+                import pygame
+                if pygame.mixer.get_init() and pygame.mixer.music.get_busy():
+                    pygame.mixer.music.fadeout(1000)
+            except Exception:
+                pass
             self._last_turn_ts = time.time()
             return
 
@@ -434,6 +582,10 @@ class VoiceLiveClient:
             self._last_turn_ts = time.time()
             return
 
+        if etype == "response.function_call_arguments.done":
+            await self._handle_function_call_arguments_done(event)
+            return
+
         if etype == "error":
             logger.error("VoiceLive: server error event: {}", event.get("error"))
             return
@@ -441,6 +593,98 @@ class VoiceLiveClient:
         # commentary/preamble/reasoning text deltas and any unknown types are
         # intentionally ignored for playback.
         logger.debug("VoiceLive: ignoring non-audio event '{}'.", etype)
+
+    async def _handle_function_call_arguments_done(self, event: dict[str, Any]) -> None:
+        """Execute a realtime function call and return its output to Azure.
+
+        Handles name translation (Azure-safe underscored names back to
+        original dot-notation) and debounces ``response.create`` so that
+        parallel tool calls don't crash Azure's state machine with
+        ``conversation_already_has_active_response``.
+        """
+        call_id = event.get("call_id")
+        azure_name = event.get("name")
+        raw_arguments = event.get("arguments") or "{}"
+        if not call_id or not isinstance(azure_name, str):
+            logger.warning("VoiceLive: malformed function call event: {}", event)
+            return
+        try:
+            arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
+            if not isinstance(arguments, dict):
+                arguments = {}
+        except json.JSONDecodeError:
+            logger.warning("VoiceLive: failed to parse function arguments for {}: {}", azure_name, raw_arguments)
+            arguments = {}
+
+        # Track this call BEFORE execution so concurrent siblings are counted.
+        self._pending_tool_calls.add(str(call_id))
+
+        # Reverse-translate the sanitized name back to the original.
+        original_name = self._tool_name_map.get(azure_name, azure_name)
+        logger.success(
+            "VoiceLive: executing tool {} (azure_name={}, call_id={}).",
+            original_name,
+            azure_name,
+            call_id,
+        )
+
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(None, self._execute_tool_call, original_name, str(call_id), arguments)
+
+        # Return the output to Azure.
+        await self._send_event(
+            {
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "function_call_output",
+                    "call_id": str(call_id),
+                    "output": str(result),
+                },
+            }
+        )
+
+        # Remove from pending set AFTER the output is sent.
+        self._pending_tool_calls.discard(str(call_id))
+
+        # Only trigger speech once ALL parallel tool outputs are returned.
+        if not self._pending_tool_calls:
+            logger.info("VoiceLive: all parallel tools resolved, triggering response.")
+            await self._send_event({"type": "response.create"})
+        else:
+            logger.info(
+                "VoiceLive: {} tool(s) still pending, deferring response.create.",
+                len(self._pending_tool_calls),
+            )
+
+    def _execute_tool_call(self, name: str, call_id: str, arguments: dict[str, Any]) -> str:
+        """Run a native or MCP tool synchronously and return string output."""
+        if name.startswith("mcp."):
+            if self._mcp_manager is None:
+                return "error: MCP tools are unavailable"
+            try:
+                return str(self._mcp_manager.call_tool(name, arguments, timeout=self._tool_timeout))
+            except Exception as ex:  # noqa: BLE001
+                logger.error("VoiceLive: MCP tool '{}' failed: {}", name, ex)
+                return f"error: MCP tool '{name}' failed - {ex}"
+
+        if name not in all_tools:
+            return f"error: no tool named {name} is available"
+
+        result_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
+        try:
+            tool_instance = tool_classes[name](
+                llm_queue=result_queue,
+                tool_config=self._tool_config,
+            )
+            tool_instance.run(call_id, arguments)
+            try:
+                result_message = result_queue.get(timeout=0.25)
+            except queue.Empty:
+                return "success"
+            return str(result_message.get("content", ""))
+        except Exception as ex:  # noqa: BLE001
+            logger.error("VoiceLive: native tool '{}' failed: {}", name, ex)
+            return f"error: tool '{name}' failed - {ex}"
 
     def _handle_user_speech_started(self) -> None:
         self.processing_active_event.set()
